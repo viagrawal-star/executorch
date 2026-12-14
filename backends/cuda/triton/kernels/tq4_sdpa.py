@@ -218,9 +218,9 @@ def _tq4_sdpa_fwd_kernel_body(
 
         if HAS_MASK:
             mask_ptrs = Mask_ptr + (
-                b * stride_mb
-                + seq_pos[:, None] * stride_mq
-                + offs_n[None, :] * stride_mk
+                b.to(tl.int64) * stride_mb
+                + seq_pos[:, None].to(tl.int64) * stride_mq
+                + offs_n[None, :].to(tl.int64) * stride_mk
             )
             mn_mask = row_valid[:, None] & kv_valid[None, :]
             mask_block = tl.load(mask_ptrs, mask=mn_mask, other=False)
@@ -930,9 +930,9 @@ def _tq4_sdpa_decode_splitk_kernel(
 
         if HAS_MASK:
             mask_ptrs = Mask_ptr + (
-                b * stride_mb
-                + seq_pos[:, None] * stride_mq
-                + offs_n[None, :] * stride_mk
+                b.to(tl.int64) * stride_mb
+                + seq_pos[:, None].to(tl.int64) * stride_mq
+                + offs_n[None, :].to(tl.int64) * stride_mk
             )
             mn_mask = row_valid[:, None] & kv_valid[None, :]
             mask_block = tl.load(mask_ptrs, mask=mn_mask, other=False)

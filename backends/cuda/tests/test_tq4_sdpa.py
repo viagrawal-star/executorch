@@ -114,6 +114,27 @@ def _reference_tq4_sdpa(
     return out, k_packed, k_norms, v_packed, v_norms
 
 
+def _strided_mask_past_int32(storage, offset_dim, Lq, Lk):
+    """Random [B, 1, Lq, Lk] bool mask carved out of ``storage``.
+
+    Every stride fits in int32, but the last batch (``offset_dim="batch"``)
+    or the last query row (``offset_dim="row"``) starts past 2**31 elements.
+    """
+    int32_max = 2**31 - 1
+    if offset_dim == "batch":
+        B = 3
+        strides = (int32_max // 2 + 1, Lq * Lk, Lk, 1)
+    else:
+        B = 1
+        strides = (0, 0, int32_max // (Lq - 1) + 1, 1)
+    storage.zero_()
+    mask = storage.as_strided((B, 1, Lq, Lk), strides)
+    keep = torch.rand(B, 1, Lq, Lk, device=storage.device) < 0.5
+    keep[..., 0] = True
+    mask.copy_(keep)
+    return mask
+
+
 def _cosine_sim(a, b):
     return F.cosine_similarity(
         a.reshape(-1).float(), b.reshape(-1).float(), dim=0
@@ -147,7 +168,17 @@ class TestTQ4Sdpa(unittest.TestCase):
         cls.tq4_sdpa = tq4_sdpa
 
     def _run_test(
-        self, B, H_q, H_kv, Lq, Lk, D, attn_mask=None, is_causal=False, min_cosine=0.95
+        self,
+        B,
+        H_q,
+        H_kv,
+        Lq,
+        Lk,
+        D,
+        attn_mask=None,
+        is_causal=False,
+        min_cosine=0.95,
+        kv_len=None,
     ):
         torch.manual_seed(42)
         centroids, boundaries, rotation = _make_codebook_and_rotation(D)
@@ -180,6 +211,7 @@ class TestTQ4Sdpa(unittest.TestCase):
             rotation,
             attn_mask=attn_mask,
             is_causal=is_causal,
+            kv_len=kv_len,
         )
 
         self.assertFalse(torch.isnan(out).any(), "NaN in output")
@@ -229,6 +261,32 @@ class TestTQ4Sdpa(unittest.TestCase):
                 mask = torch.zeros(1, 1, Lq, Lk, dtype=torch.bool, device="cuda")
                 mask[:, :, :, : Lk // 2] = True
                 self._run_test(1, 4, 4, Lq, Lk, D, attn_mask=mask)
+
+    def test_mask_offsets_past_int32(self):
+        """Mask offsets past 2**31 elements are computed without wrapping."""
+        try:
+            storage = torch.empty(2**31 + 2**16, dtype=torch.bool, device="cuda")
+        except torch.OutOfMemoryError:
+            self.skipTest("needs about 2.2 GB of free GPU memory")
+
+        # (L_q, L_kv, kv_len, offset_dim) reaching the fused and split-K
+        # decode kernels.
+        cases = [
+            (64, 128, None, "batch"),
+            (64, 128, None, "row"),
+            (1, 256, 256, "batch"),
+        ]
+        for Lq, Lk, kv_len, offset_dim in cases:
+            with self.subTest(Lq=Lq, Lk=Lk, offset_dim=offset_dim):
+                mask = _strided_mask_past_int32(storage, offset_dim, Lq, Lk)
+                kv_len_t = (
+                    None
+                    if kv_len is None
+                    else torch.tensor([kv_len], dtype=torch.int32, device="cuda")
+                )
+                self._run_test(
+                    mask.shape[0], 8, 2, Lq, Lk, 128, attn_mask=mask, kv_len=kv_len_t
+                )
 
     # ------------------------------------------------------------------
     # GQA (H_q > H_kv)

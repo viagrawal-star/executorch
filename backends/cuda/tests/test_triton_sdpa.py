@@ -69,6 +69,27 @@ def _max_abs_error(out, ref):
     return (out.float() - ref.float()).abs().max().item()
 
 
+def _strided_mask_past_int32(storage, offset_dim, Lq, Lk):
+    """Random [B, 1, Lq, Lk] bool mask carved out of ``storage``.
+
+    Every stride fits in int32, but the last batch (``offset_dim="batch"``)
+    or the last query row (``offset_dim="row"``) starts past 2**31 elements.
+    """
+    int32_max = 2**31 - 1
+    if offset_dim == "batch":
+        B = 3
+        strides = (int32_max // 2 + 1, Lq * Lk, Lk, 1)
+    else:
+        B = 1
+        strides = (0, 0, int32_max // (Lq - 1) + 1, 1)
+    storage.zero_()
+    mask = storage.as_strided((B, 1, Lq, Lk), strides)
+    keep = torch.rand(B, 1, Lq, Lk, device=storage.device) < 0.5
+    keep[..., 0] = True
+    mask.copy_(keep)
+    return mask
+
+
 # bf16 kernel vs fp32 reference tolerance.
 # The benchmark cross-validates backends at 1e-2; tests use the same bar.
 MAX_ABS_TOL = 1e-2
@@ -921,6 +942,47 @@ class TestTritonSdpa(unittest.TestCase):
         v = torch.randn(B, H, Lk, D, dtype=torch.bfloat16, device="cuda")
         with self.assertRaises(RuntimeError):
             self.sdpa(q, k, v, is_causal=True)
+
+    def test_mask_offsets_past_int32(self):
+        """Mask offsets past 2**31 elements are computed without wrapping."""
+        try:
+            storage = torch.empty(2**31 + 2**16, dtype=torch.bool, device="cuda")
+        except torch.OutOfMemoryError:
+            self.skipTest("needs about 2.2 GB of free GPU memory")
+
+        H_q, H_kv = 8, 2
+        # (D, L_q, L_kv, kv_len) reaching the pow2, non-pow2, split-K decode
+        # and small-query split-K kernels.
+        cases = [
+            (64, 64, 128, None),
+            (80, 64, 128, None),
+            (64, 1, 256, 256),
+            (64, 4, 256, 256),
+        ]
+        for (D, Lq, Lk, kv_len), offset_dim in itertools.product(
+            cases, ("batch", "row")
+        ):
+            if offset_dim == "row" and Lq == 1:
+                continue
+            with self.subTest(D=D, Lq=Lq, Lk=Lk, offset_dim=offset_dim):
+                torch.manual_seed(0)
+                mask = _strided_mask_past_int32(storage, offset_dim, Lq, Lk)
+                B = mask.shape[0]
+                q = torch.randn(B, H_q, Lq, D, dtype=torch.bfloat16, device="cuda")
+                k = torch.randn(B, H_kv, Lk, D, dtype=torch.bfloat16, device="cuda")
+                v = torch.randn(B, H_kv, Lk, D, dtype=torch.bfloat16, device="cuda")
+                kv_len_t = (
+                    None
+                    if kv_len is None
+                    else torch.tensor([kv_len], dtype=torch.int32, device="cuda")
+                )
+
+                out = self.sdpa(
+                    q, k, v, attn_mask=mask, enable_gqa=True, kv_len=kv_len_t
+                )
+                ref = _reference_sdpa(q, k, v, attn_mask=mask)
+
+                self.assertLess(_max_abs_error(out, ref), MAX_ABS_TOL)
 
 
 if __name__ == "__main__":

@@ -403,7 +403,7 @@ def _sdpa_fwd_kernel_non_pow2(
     qk_scale_log2 = scale * 1.4426950408889634
 
     if HAS_MASK:
-        mask_b_base = mask_ptr + b * stride_mb
+        mask_b_base = mask_ptr + b.to(tl.int64) * stride_mb
 
     NEG_INF: tl.constexpr = float("-inf")
 
@@ -434,8 +434,8 @@ def _sdpa_fwd_kernel_non_pow2(
         if HAS_MASK:
             m_ptrs = (
                 mask_b_base
-                + seq_pos[:, None] * stride_mlq
-                + offs_n[None, :] * stride_mlk
+                + seq_pos[:, None].to(tl.int64) * stride_mlq
+                + offs_n[None, :].to(tl.int64) * stride_mlk
             )
             tile_valid = row_valid[:, None] & kv_col_mask[None, :]
             keep = tl.load(m_ptrs, mask=tile_valid, other=False)
@@ -624,9 +624,9 @@ def _sdpa_fwd_kernel_body(  # noqa: C901
         # Decide whether any row in this tile actually attends to this KV block.
         if HAS_MASK:
             mask_ptrs = Mask_ptr + (
-                b * stride_mb
-                + (seq_pos[:, None] * stride_mq)
-                + (offs_n[None, :] * stride_mk)
+                b.to(tl.int64) * stride_mb
+                + seq_pos[:, None].to(tl.int64) * stride_mq
+                + offs_n[None, :].to(tl.int64) * stride_mk
             )
             mn_mask = row_valid[:, None] & (offs_n[None, :] < kv_len)
             mask_block = tl.load(mask_ptrs, mask=mn_mask, other=False)
@@ -1645,7 +1645,7 @@ def _sdpa_decode_splitk_kernel(
 
         if HAS_MASK:
             mask_ptrs = Mask_ptr + (
-                b * stride_mb + 0 * stride_mq + offs_n[None, :] * stride_mk
+                b.to(tl.int64) * stride_mb + offs_n[None, :].to(tl.int64) * stride_mk
             )
             mask_block = tl.load(mask_ptrs, mask=n_valid[None, :], other=False)
             qk = tl.where(
@@ -2111,9 +2111,9 @@ def _sdpa_small_query_splitk_kernel(
 
         if HAS_MASK:
             mask_ptrs = Mask_ptr + (
-                b * stride_mb
-                + query_rows[:, None] * stride_mq
-                + offs_n[None, :] * stride_mk
+                b.to(tl.int64) * stride_mb
+                + query_rows[:, None].to(tl.int64) * stride_mq
+                + offs_n[None, :].to(tl.int64) * stride_mk
             )
             mask_block = tl.load(
                 mask_ptrs,
